@@ -1,0 +1,19 @@
+# Render Blueprint: upload the contents of this "server" folder to a GitHub repository, then on Render
+# choose New > Blueprint (or New > Web Service with the same settings). See DEPLOY_AR.md.
+services:
+  - type: web
+    name: prism-arena
+    runtime: node
+    plan: free
+    buildCommand: echo "no build needed"
+    startCommand: node server.js
+    healthCheckPath: /
+    envVars:
+      # Real Google accounts only: guest "dev:" tokens are refused. Never set ALLOW_DEV=1 on a public host.
+      - key: ALLOW_DEV
+        value: "0"
+      # Optional: the defaults are the game's own Supabase project (see server.js). Never use a secret key here.
+      # - key: SUPABASE_URL
+      #   value: https://ozhfbekcdascepmognhq.supabase.co
+      # - key: SUPABASE_KEY
+      #   value: sb_publishable_j9zjQWDwn-yuGpDIxRk_Pw_wp82PtRO
