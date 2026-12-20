@@ -243,8 +243,10 @@ function verifySupabase(accessToken) {
 const rooms = new Map();
 let nextRoomId = 1;
 
-function newRoom(mode, map, place = '') {
-  const r = { id: nextRoomId++, mode, map, place, players: new Array(ROOM_SIZE).fill(null),
+// `ver` = the version of a published Studio game that the room plays (0 for the built-in game and for old clients).
+// Players keep a copy of the game on their device, so two players with different versions must never share a room.
+function newRoom(mode, map, place = '', ver = 0) {
+  const r = { id: nextRoomId++, mode, map, place, ver, players: new Array(ROOM_SIZE).fill(null),
               active: 0, last: Date.now(), closed: false, host: -1 };
   rooms.set(r.id, r);
   return r;
@@ -294,22 +296,22 @@ function joinInfo(cls, color, trim, trail, name, look) {
 
 // `target` = a room to enter on purpose (joining a friend); the caller has already checked it.
 // The room a friend is in, when it is the same map and has a free slot.
-function preferred(id, mode, map, place) {
+function preferred(id, mode, map, place, ver = 0) {
   const r = rooms.get(parseInt(id, 10));
-  return r && r.mode === mode && r.map === map && r.place === place && !r.closed && count(r) < ROOM_SIZE ? r : null;
+  return r && r.mode === mode && r.map === map && r.place === place && r.ver === ver && !r.closed && count(r) < ROOM_SIZE ? r : null;
 }
 
-function joinRoom(client, mode, map, info, target, place = '') {
+function joinRoom(client, mode, map, info, target, place = '', ver = 0) {
   leaveRoom(client);
   let room = target || null;
   if (!room) {
     for (const r of rooms.values()) {
-      if (r.mode === mode && r.map === map && r.place === place && !r.closed && count(r) < ROOM_SIZE) {
+      if (r.mode === mode && r.map === map && r.place === place && r.ver === ver && !r.closed && count(r) < ROOM_SIZE) {
         if (!room || count(r) > count(room)) room = r; // fill the fullest room first
       }
     }
   }
-  if (!room) room = newRoom(mode, map, place);
+  if (!room) room = newRoom(mode, map, place, ver);
   tickRoom(room);
 
   const slot = room.players.findIndex((p) => !p);
@@ -325,7 +327,7 @@ function joinRoom(client, mode, map, info, target, place = '') {
   client.slot = slot;
   if (room.host < 0 || !room.players[room.host]) pickHost(room);
 
-  send(client, ['ROOM', room.id, slot, team, (room.place ? 0 : room.active).toFixed(2), mode, map, room.host, ...(room.place ? [room.place] : [])].join('\t'));
+  send(client, ['ROOM', room.id, slot, team, (room.place ? 0 : room.active).toFixed(2), mode, map, room.host, ...(room.place ? [room.place, room.ver] : [])].join('\t'));
   for (let s = 0; s < ROOM_SIZE; s++) {
     const o = room.players[s];
     if (o && s !== slot) {
@@ -554,10 +556,11 @@ function handle(client, line) {
       const mode = int(f[1], 0, MODES - 1, 0), map = int(f[2], 0, MAPS - 1, 0);
       return joinRoom(client, mode, map, info, preferred(f[9], mode, map, ''));
     }
-    case 'SJOIN': { // place cls color trim trail name look: one room set per published Studio game
+    case 'SJOIN': { // place cls color trim trail name look room version: one room set per published Studio game AND version
       const place = clean(f[1] || '', 64);
       if (!place) return;
-      return joinRoom(client, 3, 0, joinInfo(f[2], f[3], f[4], f[5], f[6], f[7]), preferred(f[8], 3, 0, place), place); // 3 = parkour
+      const ver = int(f[9], 0, 2000000000, 0); // an old client sends no version: it only meets other old clients
+      return joinRoom(client, 3, 0, joinInfo(f[2], f[3], f[4], f[5], f[6], f[7]), preferred(f[8], 3, 0, place, ver), place, ver); // 3 = parkour
     }
     case 'LEAVE':
       return leaveRoom(client);
