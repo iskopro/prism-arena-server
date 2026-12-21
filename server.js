@@ -46,6 +46,8 @@ const { EventEmitter } = require('events');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { createMcpRelay } = require('./mcp_relay');
+const mcpRelay = createMcpRelay();
 
 const PORT = parseInt(process.env.PORT || '7777', 10);
 const HOST = process.env.HOST || '';
@@ -683,7 +685,8 @@ function allowMessage(client) {
 // write(str) / destroy() / destroyed and 'data' (string) + 'close' events, so the game logic below does not
 // care whether a player came in over raw TCP or over a WebSocket.
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
-const WS_MAX_PAYLOAD = 16384;      // the largest legitimate message (a voice frame) is far below this
+const WS_MAX_PAYLOAD = 16384;
+const MCP_WS_MAX_PAYLOAD = 8 * 1024 * 1024 + 65536;
 
 function wsFrame(opcode, payload) {
   const n = payload.length;
@@ -695,12 +698,14 @@ function wsFrame(opcode, payload) {
 }
 
 class WsLink extends EventEmitter {
-  constructor(sock) {
+  constructor(sock, maxPayload = WS_MAX_PAYLOAD) {
     super();
     this.sock = sock;
+    this.maxPayload = maxPayload;
     this.destroyed = false;
     this.buf = Buffer.alloc(0);
     this.frag = [];
+    this.fragBytes = 0;
     sock.on('data', (d) => this.onBytes(d));
     sock.on('close', () => this.destroy());
     sock.on('error', () => this.destroy());
@@ -709,6 +714,10 @@ class WsLink extends EventEmitter {
     if (this.destroyed) return;
     const text = str.endsWith('\n') ? str.slice(0, -1) : str;
     try { this.sock.write(wsFrame(0x1, Buffer.from(text, 'utf8'))); } catch (_) { this.destroy(); }
+  }
+  ping() {
+    if (this.destroyed) return;
+    try { this.sock.write(wsFrame(0x9, Buffer.from('isk-mcp-heartbeat'))); } catch (_) { this.destroy(); }
   }
   destroy() {
     if (this.destroyed) return;
@@ -733,10 +742,10 @@ class WsLink extends EventEmitter {
       } else if (len === 127) {
         if (b.length < 10) return;
         const big = b.readBigUInt64BE(2);
-        if (big > BigInt(WS_MAX_PAYLOAD)) { this.destroy(); return; }
+        if (big > BigInt(this.maxPayload)) { this.destroy(); return; }
         len = Number(big); off = 10;
       }
-      if (!masked || len > WS_MAX_PAYLOAD) { this.destroy(); return; }   // clients must mask their frames
+      if (!masked || len > this.maxPayload) { this.destroy(); return; }   // clients must mask their frames
       if (b.length < off + 4 + len) return;                               // wait for the rest
       const mask = b.subarray(off, off + 4);
       const payload = Buffer.alloc(len);
@@ -759,10 +768,12 @@ class WsLink extends EventEmitter {
     if (op === 0xA) return;                                               // pong
     if (op === 0x0 || op === 0x1 || op === 0x2) {                         // continuation / text / binary
       this.frag.push(payload);
-      if (this.frag.reduce((n, x) => n + x.length, 0) > WS_MAX_PAYLOAD) { this.destroy(); return; }
+      this.fragBytes += payload.length;
+      if (this.fragBytes > this.maxPayload) { this.destroy(); return; }
       if (fin) {
         const msg = Buffer.concat(this.frag).toString('utf8');
         this.frag = [];
+        this.fragBytes = 0;
         this.emit('data', msg + '\n');
       }
     }
@@ -808,8 +819,11 @@ function attach(socket, first) {
   return client;
 }
 
-// HTTP side of the port: a health check page and the WebSocket upgrade.
+// HTTP side of the port: health checks, public MCP relay requests and WebSocket upgrades.
 const httpServer = http.createServer((req, res) => {
+  if (mcpRelay.handleHttp(req, res)) return;
+  // No OAuth here: answer discovery probes from MCP web connectors with a clear 404.
+  if (String(req.url || '').startsWith('/.well-known/')) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end('Prism Arena server is running (' + clients.size + ' connected)\n');
 });
@@ -817,6 +831,30 @@ httpServer.on('clientError', (e, socket) => { try { socket.destroy(); } catch (_
 httpServer.on('upgrade', (req, socket, head) => {
   const key = req.headers['sec-websocket-key'];
   if (String(req.headers.upgrade || '').toLowerCase() !== 'websocket' || !key) { socket.destroy(); return; }
+  let requestUrl;
+  try { requestUrl = new URL(req.url, 'http://' + (req.headers.host || 'localhost')); }
+  catch (_) { socket.destroy(); return; }
+  const relayMatch = requestUrl.pathname.match(/^\/mcp\/relay\/([0-9a-f]{32})$/i);
+  const bearer = String(req.headers.authorization || '');
+  if (requestUrl.pathname.startsWith('/mcp/relay/')) {
+    if (!relayMatch || !bearer.startsWith('Bearer ')) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    const relayKey = bearer.slice(7).trim();
+    if (relayKey.length < 24 || relayKey.length > 512) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n\r\n');
+      return;
+    }
+    const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+                 'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
+    socket.setNoDelay(true);
+    const link = new WsLink(socket, MCP_WS_MAX_PAYLOAD);
+    if (!mcpRelay.attachStudio(relayMatch[1].toLowerCase(), relayKey, '', link)) link.destroy();
+    if (head && head.length && !link.destroyed) link.onBytes(head);
+    return;
+  }
   const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
                'Sec-WebSocket-Accept: ' + accept + '\r\n\r\n');
@@ -850,6 +888,7 @@ setInterval(() => {
   const now = Date.now();
   for (const c of clients) if (now - c.lastSeen > 30000) c.socket.destroy();
 }, 5000);
+setInterval(() => mcpRelay.heartbeat(), 25000);
 
 server.on('error', (e) => { console.error('server error:', e.message); process.exit(1); });
 

@@ -1,2 +1,2 @@
 { "name": "prism-arena-server", "version": "1.0.0", "private": true, "main": "server.js",
-  "scripts": { "start": "node server.js" }, "engines": { "node": ">=16" } }
+  "scripts": { "start": "node server.js", "test:mcp": "node test_mcp_relay.js", "test:mcpb": "node test_mcpb_bridge.js" }, "engines": { "node": ">=16" } }
