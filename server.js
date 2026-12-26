@@ -67,6 +67,8 @@ const RATE_PER_SEC = 120;          // sustained messages per second per client
 const RATE_BURST = 240;            // short bursts are fine (a 20 Hz state stream is ~20/s)
 const RATE_KICK_DROPS = 1500;      // a client that keeps flooding gets disconnected
 const CHAT_MAX = 120;              // characters per chat message
+const SGAME_CHUNK_MAX = 3700;      // shared Studio game: base64 characters in one chunk (a line stays under 4000)
+const SGAME_PARTS_MAX = 600;       // chunks in one shared-game message
 const CHAT_WINDOW_MS = 8000;       // chat flood window ...
 const CHAT_BURST = 5;              // ... at most this many messages inside it
 const CHAT_MIN_GAP_MS = 350;       // and never faster than this
@@ -172,9 +174,10 @@ function chatBlocked(client, text) {
 
 // Every number a client relays to the others is parsed and clamped here, so a
 // modified client cannot push NaN / huge values into the other players' games.
-function cleanState(f) { // x y z yaw ax ay az vx vz alive hp shield
+function cleanState(f, wide) { // x y z yaw ax ay az vx vz alive hp shield   (wide: Studio maps are bigger)
+  const h = wide ? 20000 : 400, lo = wide ? -5000 : -60, hi = wide ? 20000 : 160;
   return [
-    fix(f[1], -400, 400, 0, 3), fix(f[2], -60, 160, 0, 3), fix(f[3], -400, 400, 0, 3),
+    fix(f[1], -h, h, 0, 3), fix(f[2], lo, hi, 0, 3), fix(f[3], -h, h, 0, 3),
     fix(f[4], -1000, 1000, 0, 3),
     fix(f[5], -1.5, 1.5, 0, 3), fix(f[6], -1.5, 1.5, 0, 3), fix(f[7], -1.5, 1.5, 0, 3),
     fix(f[8], -200, 200, 0, 2), fix(f[9], -200, 200, 0, 2),
@@ -577,8 +580,26 @@ function handle(client, line) {
   const slot = client.slot;
 
   switch (cmd) {
+    case 'SGAME': { // shared Studio game: to seq part total data (-> SGAME from seq part total data)
+      if (!room.place) return;
+      const data = f[5] || '';
+      if (data.length === 0 || data.length > SGAME_CHUNK_MAX || !/^[A-Za-z0-9+/=]+$/.test(data)) return;
+      const total = int(f[4], 1, SGAME_PARTS_MAX, 1);
+      const out = ['SGAME', slot, int(f[2], 0, 1e9, 0), int(f[3], 0, total - 1, 0), total, data].join('\t');
+      // The host owns the game state: only it may reach the other players. Everybody else can only talk to the host.
+      if (room.host !== slot) {
+        const h = room.players[room.host];
+        if (h) send(h.client, out);
+        return;
+      }
+      const to = int(f[1], -1, ROOM_SIZE - 1, -1);
+      if (to < 0) return broadcast(room, out, slot);
+      const p = room.players[to];
+      if (p && to !== slot) send(p.client, out);
+      return;
+    }
     case 'ST': // x y z yaw ax ay az vx vz alive hp shield  (12 fields)
-      return broadcast(room, 'ST\t' + slot + '\t' + cleanState(f), slot);
+      return broadcast(room, 'ST\t' + slot + '\t' + cleanState(f, !!room.place), slot);
     case 'FIRE': case 'ABIL': case 'ULT':
       return broadcast(room, cmd + '\t' + slot + '\t' + cleanDir(f), slot);
     case 'ATK': // dx dy dz moveId  (melee move started)
